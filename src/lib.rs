@@ -1234,6 +1234,69 @@ mod tests {
     use super::Version;
 
     #[test]
+    fn test_config_profiles() {
+        const SENTINEL: &str = "CMAKE_RS_TEST_EXPECTED_PROFILE";
+        const MARKER: &str = "CMAKE_RS_TEST_PROFILE_OK";
+
+        if let Ok(expected) = std::env::var(SENTINEL) {
+            let cfg = super::Config::new(".");
+            assert_eq!(cfg.get_profile(), expected);
+            println!("[{}={}]", MARKER, expected);
+            return;
+        }
+
+        let mut cfg = super::Config::new(".");
+        assert_eq!(cfg.profile("CustomProfile").get_profile(), "CustomProfile");
+        assert_eq!(cfg.profile.as_deref(), Some("CustomProfile"));
+        assert_eq!(cfg.get_profile(), "CustomProfile");
+
+        let exe = std::env::current_exe().expect("failed to locate test binary");
+        let cases = [
+            ("debug", "0", "false", "Debug"),
+            ("debug", "0", "true", "Debug"),
+            ("release", "0", "false", "Debug"),
+            ("release", "1", "false", "Release"),
+            ("release", "2", "false", "Release"),
+            ("release", "3", "false", "Release"),
+            ("release", "1", "true", "RelWithDebInfo"),
+            ("release", "2", "true", "RelWithDebInfo"),
+            ("release", "3", "true", "RelWithDebInfo"),
+            ("release", "s", "false", "MinSizeRel"),
+            ("release", "s", "true", "MinSizeRel"),
+            ("release", "z", "false", "MinSizeRel"),
+            ("release", "z", "true", "MinSizeRel"),
+            ("debug", "unknown", "false", "Debug"),
+            ("bench", "unknown", "false", "Release"),
+            ("unknown", "unknown", "unknown", "RelWithDebInfo"),
+        ];
+
+        for (profile, opt_level, debug, expected) in cases {
+            let output = std::process::Command::new(&exe)
+                .args(["--exact", "tests::test_config_profiles", "--nocapture"])
+                .env(SENTINEL, expected)
+                .env("PROFILE", profile)
+                .env("OPT_LEVEL", opt_level)
+                .env("DEBUG", debug)
+                .output()
+                .expect("failed to spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let marker = format!("[{}={}]", MARKER, expected);
+            assert!(
+                output.status.success() && stdout.contains(&marker),
+                "child test failed for PROFILE={}, OPT_LEVEL={}, DEBUG={}, expected={} (status: {:?})\nstdout:\n{}\nstderr:\n{}",
+                profile,
+                opt_level,
+                debug,
+                expected,
+                output.status,
+                stdout,
+                stderr
+            );
+        }
+    }
+
+    #[test]
     fn test_cmake_version() {
         let text = "cmake version 3.22.2
 
