@@ -106,6 +106,33 @@ pub fn build<P: AsRef<Path>>(path: P) -> PathBuf {
     Config::new(path.as_ref()).build()
 }
 
+/// Configures the project rooted at `path` with the default cmake options,
+/// without building or installing it.
+///
+/// # Examples
+///
+/// ```no_run
+/// use cmake;
+///
+/// // Configures the project in the directory located in `libfoo`
+/// let dst = cmake::configure("libfoo");
+///
+/// println!("cargo:root={}", dst.display());
+/// ```
+///
+pub fn configure<P: AsRef<Path>>(path: P) -> PathBuf {
+    Config::new(path.as_ref()).configure()
+}
+
+struct ConfigureResult {
+    dst: PathBuf,
+    build_dir: PathBuf,
+    target: String,
+    profile: String,
+    version: Version,
+    compiler_envs: Vec<(OsString, OsString)>,
+}
+
 impl Config {
     /// Return explicitly set profile or infer `CMAKE_BUILD_TYPE` from Rust's compilation profile.
     ///
@@ -433,12 +460,7 @@ impl Config {
         self
     }
 
-    /// Run this configuration, compiling the library with all the configured
-    /// options.
-    ///
-    /// This will run both the build system generator command as well as the
-    /// command to build the library.
-    pub fn build(&mut self) -> PathBuf {
+    fn configure_inner(&mut self) -> ConfigureResult {
         let target = match self.target.clone() {
             Some(t) => t,
             None => getenv_unwrap("TARGET"),
@@ -819,7 +841,11 @@ impl Config {
             cmd.arg("-DCMAKE_VERBOSE_MAKEFILE:BOOL=ON");
         }
 
-        for (k, v) in c_compiler.get_envs() {
+        let compiler_envs = c_compiler
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect::<Vec<_>>();
+        for (k, v) in &compiler_envs {
             cmd.env(k, v);
         }
         for (k, v) in &self.env {
@@ -833,11 +859,43 @@ impl Config {
             println!("CMake project was already configured. Skipping configuration step.");
         }
 
+        ConfigureResult {
+            dst,
+            build_dir,
+            target,
+            profile,
+            version,
+            compiler_envs,
+        }
+    }
+
+    /// Configures the project without building or installing it.
+    pub fn configure(&mut self) -> PathBuf {
+        let configured = self.configure_inner();
+        println!("cargo:root={}", configured.dst.display());
+        configured.dst
+    }
+
+    /// Run this configuration, compiling the library with all the configured
+    /// options.
+    ///
+    /// This will run both the build system generator command as well as the
+    /// command to build the library.
+    pub fn build(&mut self) -> PathBuf {
+        let ConfigureResult {
+            dst,
+            build_dir,
+            target,
+            profile,
+            version,
+            compiler_envs,
+        } = self.configure_inner();
+
         // And build!
         let mut cmd = self.cmake_build_command(&target);
         cmd.current_dir(&build_dir);
 
-        for (k, v) in c_compiler.get_envs() {
+        for (k, v) in &compiler_envs {
             cmd.env(k, v);
         }
         for (k, v) in &self.env {
