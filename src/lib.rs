@@ -646,13 +646,14 @@ impl Config {
             // If we're on MSVC we need to be sure to use the right generator or
             // otherwise we won't get 32/64 bit correct automatically.
             // This also guarantees that NMake generator isn't chosen implicitly.
-            let using_nmake_generator = if let Some(g) = &generator {
-                g == "NMake Makefiles" || g == "NMake Makefiles JOM"
+            let using_vs_generator = if let Some(g) = &generator {
+                is_visual_studio_generator(g)
             } else {
                 cmd.arg("-G").arg(self.visual_studio_generator(&target));
-                false
+                true
             };
-            if !is_ninja && !using_nmake_generator {
+            // Only the Visual Studio generators accept `-T` and `-A`.
+            if using_vs_generator {
                 if target.contains("x86_64") {
                     if self.generator_toolset.is_none() {
                         cmd.arg("-Thost=x64");
@@ -1140,6 +1141,10 @@ fn fail(s: &str) -> ! {
 
 /// Returns whether the given MAKEFLAGS indicate that there is an available
 /// jobserver that uses a named pipe (fifo)
+fn is_visual_studio_generator(generator: &OsStr) -> bool {
+    generator.to_string_lossy().starts_with("Visual Studio")
+}
+
 fn uses_named_pipe_jobserver(makeflags: &OsStr) -> bool {
     makeflags
         .to_string_lossy()
@@ -1230,6 +1235,7 @@ fn find_cmake_executable(_target: &str) -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
+    use super::is_visual_studio_generator;
     use super::uses_named_pipe_jobserver;
     use super::Version;
 
@@ -1255,5 +1261,20 @@ CMake suite maintained and supported by Kitware (kitware.com/cmake).
         assert!(!uses_named_pipe_jobserver(
             "-j --jobserver-auth=8:9".as_ref()
         ));
+    }
+
+    #[test]
+    fn test_is_visual_studio_generator() {
+        assert!(is_visual_studio_generator("Visual Studio 17 2022".as_ref()));
+        for generator in [
+            "Unix Makefiles",
+            "MinGW Makefiles",
+            "NMake Makefiles",
+            "NMake Makefiles JOM",
+            "Ninja",
+            "Ninja Multi-Config",
+        ] {
+            assert!(!is_visual_studio_generator(generator.as_ref()));
+        }
     }
 }
