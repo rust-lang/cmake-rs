@@ -1010,10 +1010,12 @@ impl Config {
         // CMake will apparently store canonicalized paths which normally
         // isn't relevant to us but we canonicalize it here to ensure
         // we're both checking the same thing.
-        let path = self
-            .path
-            .canonicalize()
-            .unwrap_or_else(|_| self.path.to_owned());
+        let path = if self.path.file_name() == Some(std::ffi::OsStr::new("CMakeLists.txt")) {
+            self.path.parent().unwrap_or(&self.path)
+        } else {
+            &self.path
+        };
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
 
         let mut f = match File::open(dir.join("CMakeCache.txt")) {
             Ok(f) => f,
@@ -1231,7 +1233,9 @@ fn find_cmake_executable(_target: &str) -> Option<OsString> {
 #[cfg(test)]
 mod tests {
     use super::uses_named_pipe_jobserver;
+    use super::Config;
     use super::Version;
+    use std::fs;
 
     #[test]
     fn test_cmake_version() {
@@ -1255,5 +1259,36 @@ CMake suite maintained and supported by Kitware (kitware.com/cmake).
         assert!(!uses_named_pipe_jobserver(
             "-j --jobserver-auth=8:9".as_ref()
         ));
+    }
+
+    #[test]
+    fn cmakelists_path_does_not_clear_build_dir() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "cmake-rs-maybe-clear-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source_dir = test_dir.join("source");
+        let build_dir = test_dir.join("build");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
+
+        let cmake_lists = source_dir.join("CMakeLists.txt");
+        fs::write(&cmake_lists, "").unwrap();
+        let cmake_home = source_dir.canonicalize().unwrap();
+        fs::write(
+            build_dir.join("CMakeCache.txt"),
+            format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", cmake_home.display()),
+        )
+        .unwrap();
+
+        Config::new(cmake_lists).maybe_clear(&build_dir);
+
+        let cache_preserved = build_dir.join("CMakeCache.txt").exists();
+        fs::remove_dir_all(test_dir).unwrap();
+        assert!(cache_preserved);
     }
 }
