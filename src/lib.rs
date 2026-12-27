@@ -724,6 +724,9 @@ impl Config {
                 Some(s) => s.starts_with("-O") || s.starts_with("/O") || s == "-g",
                 None => false,
             };
+            // Skip explicit -DCMAKE_* tool paths when a toolchain file is used or on non-Ninja Windows generators.
+            let should_define_tool_paths = !self.defined("CMAKE_TOOLCHAIN_FILE")
+                && (env::consts::FAMILY != "windows" || (msvc && is_ninja));
             let mut set_compiler = |kind: &str, compiler: &cc::Tool, extra: &OsString| {
                 let flag_var = format!("CMAKE_{}_FLAGS", kind);
                 let tool_var = format!("CMAKE_{}_COMPILER", kind);
@@ -777,38 +780,49 @@ impl Config {
                 // Also specify this on Windows only if we use MSVC with Ninja,
                 // as it's not needed for MSVC with Visual Studio generators and
                 // for MinGW it doesn't really vary.
-                if !self.defined("CMAKE_TOOLCHAIN_FILE")
-                    && !self.defined(&tool_var)
-                    && (env::consts::FAMILY != "windows" || (msvc && is_ninja))
-                {
-                    let mut ccompiler = OsString::from("-D");
-                    ccompiler.push(&tool_var);
-                    ccompiler.push("=");
-                    ccompiler.push(find_exe(compiler.path()));
-                    #[cfg(windows)]
-                    {
-                        // CMake doesn't like unescaped `\`s in compiler paths
-                        // so we either have to escape them or replace with `/`s.
-                        use std::os::windows::ffi::{OsStrExt, OsStringExt};
-                        let wchars = ccompiler
-                            .encode_wide()
-                            .map(|wchar| {
-                                if wchar == b'\\' as u16 {
-                                    '/' as u16
-                                } else {
-                                    wchar
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        ccompiler = OsString::from_wide(&wchars);
-                    }
-                    cmd.arg(ccompiler);
+                if should_define_tool_paths && !self.defined(&tool_var) {
+                    cmd.arg(cmake_path_define(&tool_var, &find_exe(compiler.path())));
                 }
             };
 
             set_compiler("C", &c_compiler, &self.cflags);
             set_compiler("CXX", &cxx_compiler, &self.cxxflags);
             set_compiler("ASM", &asm_compiler, &self.asmflags);
+
+            // Forward the archiver and ranlib resolved by `cc` so CMake uses the
+            // same binutils when cross-compiling or when `AR` / `RANLIB` are set.
+            if should_define_tool_paths && !target.contains("emscripten") {
+                let resolve_non_default = |default: &str, tool: Result<Command, cc::Error>| {
+                    let tool = tool.ok()?;
+                    let program = Path::new(tool.get_program());
+                    if program == Path::new(default) {
+                        return None;
+                    }
+                    resolve_exe(program)
+                };
+
+                let ar_defined = self.defined("CMAKE_AR");
+                let ranlib_defined = self.defined("CMAKE_RANLIB");
+                let ar_exe = if ar_defined {
+                    None
+                } else {
+                    resolve_non_default("ar", c_cfg.try_get_archiver())
+                };
+                let ranlib_exe = if msvc || ranlib_defined {
+                    None
+                } else {
+                    resolve_non_default("ranlib", c_cfg.try_get_ranlib())
+                };
+
+                let (ar, ranlib) =
+                    resolve_archiver_and_ranlib(ar_exe, ranlib_exe, msvc, ranlib_defined);
+                if let Some(ar) = ar {
+                    cmd.arg(cmake_path_define("CMAKE_AR", &ar));
+                }
+                if let Some(ranlib) = ranlib {
+                    cmd.arg(cmake_path_define("CMAKE_RANLIB", &ranlib));
+                }
+            }
         }
 
         if !self.defined("CMAKE_BUILD_TYPE") {
@@ -1120,11 +1134,145 @@ fn run(cmd: &mut Command, program: &str) {
     }
 }
 
+/// Formats a `-D<var>=<path>` CMake argument, normalizing Windows path separators.
+fn cmake_path_define(var: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from("-D");
+    arg.push(var);
+    arg.push("=");
+    arg.push(path);
+    #[cfg(windows)]
+    {
+        // CMake doesn't like unescaped `\`s in tool paths
+        // so we either have to escape them or replace with `/`s.
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wchars = arg
+            .encode_wide()
+            .map(|wchar| {
+                if wchar == b'\\' as u16 {
+                    '/' as u16
+                } else {
+                    wchar
+                }
+            })
+            .collect::<Vec<_>>();
+        arg = OsString::from_wide(&wchars);
+    }
+    arg
+}
+
 fn find_exe(path: &Path) -> PathBuf {
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .map(|p| p.join(path))
         .find(|p| fs::metadata(p).is_ok())
         .unwrap_or_else(|| path.to_owned())
+}
+
+/// Derives a matching `*-ranlib` binary name from a prefixed `*-ar` binary name.
+fn sibling_ranlib_name(ar_name: &str) -> Option<String> {
+    let (stem, ext) = if let Some(s) = ar_name.strip_suffix(".exe") {
+        (s, ".exe")
+    } else if let Some(s) = ar_name.strip_suffix(".EXE") {
+        (s, ".EXE")
+    } else {
+        (ar_name, "")
+    };
+
+    if let Some(prefix) = stem.strip_suffix("-ar") {
+        if !prefix.is_empty() {
+            return Some(format!("{}-ranlib{}", prefix, ext));
+        }
+    }
+    if let Some((prefix, ver)) = stem.rsplit_once("-ar-") {
+        if !prefix.is_empty()
+            && !ver.is_empty()
+            && ver.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return Some(format!("{}-ranlib-{}{}", prefix, ver, ext));
+        }
+    }
+    None
+}
+
+/// Finds a sibling `*-ranlib` binary in the same directory as the archiver.
+fn find_sibling_ranlib(ar_path: &Path) -> Option<PathBuf> {
+    let file_name = ar_path.file_name()?.to_str()?;
+    let ranlib_name = sibling_ranlib_name(file_name)?;
+    let sibling = ar_path.parent()?.join(ranlib_name);
+    if sibling.is_file() {
+        Some(sibling)
+    } else {
+        None
+    }
+}
+
+/// Pairs a resolved archiver with a matching ranlib, deriving a sibling `*-ranlib` when needed.
+fn resolve_archiver_and_ranlib(
+    ar: Option<PathBuf>,
+    ranlib: Option<PathBuf>,
+    msvc: bool,
+    ranlib_defined: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    if msvc || ranlib_defined {
+        return (ar, None);
+    }
+    if ranlib.is_some() {
+        return (ar, ranlib);
+    }
+    // Avoid forwarding CMAKE_AR alone: pairing a custom archiver with
+    // CMake's host ranlib can corrupt cross-compiled archives.
+    match ar {
+        Some(ar) => match find_sibling_ranlib(&ar) {
+            Some(sibling) => (Some(ar), Some(sibling)),
+            None => (None, None),
+        },
+        None => (None, None),
+    }
+}
+
+/// Resolves an executable name or path to an existing absolute path.
+fn resolve_exe(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        return if path.is_file() {
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
+    }
+
+    if path.components().count() > 1 {
+        let abs = env::current_dir().ok()?.join(path);
+        return if abs.is_file() { Some(abs) } else { None };
+    }
+
+    env::split_paths(&env::var_os("PATH").unwrap_or_default()).find_map(|dir| {
+        let candidate = dir.join(path);
+        let found = if candidate.is_file() {
+            Some(candidate)
+        } else {
+            #[cfg(windows)]
+            {
+                if path.extension().is_none() {
+                    let with_exe = candidate.with_extension("exe");
+                    if with_exe.is_file() {
+                        Some(with_exe)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        }?;
+        if found.is_absolute() {
+            Some(found)
+        } else {
+            env::current_dir().ok().map(|cwd| cwd.join(found))
+        }
+    })
 }
 
 fn getenv_unwrap(v: &str) -> String {
@@ -1230,6 +1378,12 @@ fn find_cmake_executable(_target: &str) -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::resolve_archiver_and_ranlib;
+    use super::resolve_exe;
+    use super::sibling_ranlib_name;
     use super::uses_named_pipe_jobserver;
     use super::Version;
 
@@ -1255,5 +1409,88 @@ CMake suite maintained and supported by Kitware (kitware.com/cmake).
         assert!(!uses_named_pipe_jobserver(
             "-j --jobserver-auth=8:9".as_ref()
         ));
+    }
+
+    #[test]
+    fn test_resolve_exe() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(resolve_exe(&exe), Some(exe));
+        assert_eq!(
+            resolve_exe(Path::new("nonexistent-tool-cmake-rs-test-9f8e7d")),
+            None
+        );
+        let rel = Path::new("src/lib.rs");
+        assert_eq!(
+            resolve_exe(rel),
+            Some(std::env::current_dir().unwrap().join(rel))
+        );
+    }
+
+    #[test]
+    fn test_sibling_ranlib_name() {
+        assert_eq!(
+            sibling_ranlib_name("llvm-ar").as_deref(),
+            Some("llvm-ranlib")
+        );
+        assert_eq!(
+            sibling_ranlib_name("llvm-ar-18").as_deref(),
+            Some("llvm-ranlib-18")
+        );
+        assert_eq!(
+            sibling_ranlib_name("aarch64-linux-gnu-ar").as_deref(),
+            Some("aarch64-linux-gnu-ranlib")
+        );
+        assert_eq!(
+            sibling_ranlib_name("x86_64-linux-gnu-gcc-ar").as_deref(),
+            Some("x86_64-linux-gnu-gcc-ranlib")
+        );
+        assert_eq!(
+            sibling_ranlib_name("llvm-ar.exe").as_deref(),
+            Some("llvm-ranlib.exe")
+        );
+        assert_eq!(sibling_ranlib_name("ar"), None);
+    }
+
+    #[test]
+    fn test_resolve_archiver_and_ranlib() {
+        let base = std::env::temp_dir().join(format!("cmake-rs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        // Existing sibling *-ranlib next to ar forwards both CMAKE_AR and CMAKE_RANLIB.
+        let with_sibling = base.join("with_sibling");
+        fs::create_dir_all(&with_sibling).unwrap();
+        let ar = with_sibling.join("llvm-ar");
+        let ranlib = with_sibling.join("llvm-ranlib");
+        fs::write(&ar, b"").unwrap();
+        fs::write(&ranlib, b"").unwrap();
+        assert_eq!(
+            resolve_archiver_and_ranlib(Some(ar.clone()), None, false, false),
+            (Some(ar), Some(ranlib))
+        );
+
+        // Missing sibling *-ranlib when RANLIB is unset skips CMAKE_AR.
+        let without_sibling = base.join("without_sibling");
+        fs::create_dir_all(&without_sibling).unwrap();
+        let ar = without_sibling.join("llvm-ar");
+        fs::write(&ar, b"").unwrap();
+        assert_eq!(
+            resolve_archiver_and_ranlib(Some(ar.clone()), None, false, false),
+            (None, None)
+        );
+
+        // Explicit RANLIB forwards both CMAKE_AR and CMAKE_RANLIB even without a sibling.
+        let explicit_ranlib = without_sibling.join("custom-ranlib");
+        fs::write(&explicit_ranlib, b"").unwrap();
+        assert_eq!(
+            resolve_archiver_and_ranlib(
+                Some(ar.clone()),
+                Some(explicit_ranlib.clone()),
+                false,
+                false
+            ),
+            (Some(ar), Some(explicit_ranlib))
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
